@@ -9,6 +9,8 @@
 #include <unordered_map>
 #include <mutex>
 #include <vector>
+#include <thread>
+#include <chrono>
 #include <android/log.h>
 
 #ifdef LLAMA_AVAILABLE
@@ -272,8 +274,13 @@ Java_com_redditfa_core_inference_LlamaEngine_generateStream(
 
     // Get callback method - Kotlin lambda implements Function1<String, Unit>
     jclass callbackClass = env->GetObjectClass(callback);
+    if (!callbackClass) {
+        LOGE("Failed to get callback class");
+        return;
+    }
     jmethodID invokeMethod = env->GetMethodID(callbackClass, "invoke",
                                                "(Ljava/lang/Object;)Ljava/lang/Object;");
+    env->DeleteLocalRef(callbackClass);  // Release local ref after getting method ID
     if (!invokeMethod) {
         LOGE("Failed to find invoke method on callback");
         return;
@@ -412,8 +419,16 @@ Java_com_redditfa_core_inference_LlamaEngine_freeModel(
         return;
     }
 
-    // Unregister first to prevent concurrent access
+    // Request cancellation first to stop any in-flight generation
+    wrapper->cancel_requested.store(true);
+
+    // Unregister to prevent new access
     unregister_context(modelPtr);
+
+    // Brief delay to allow in-flight operations to notice cancellation and exit
+    // This is a best-effort approach; callers should ensure no generation is active
+    // before calling freeModel for guaranteed safety.
+    std::this_thread::sleep_for(std::chrono::milliseconds(10));
 
 #ifdef LLAMA_AVAILABLE
     if (wrapper->ctx) {

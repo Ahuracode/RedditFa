@@ -2,6 +2,8 @@ package com.redditfa.core.translation
 
 import com.redditfa.core.database.TranslationDao
 import com.redditfa.core.database.TranslationEntity
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.channelFlow
 import java.security.MessageDigest
@@ -60,7 +62,7 @@ class TranslationRepository @Inject constructor(
     private val translationDao: TranslationDao,
     private val translationEngine: TranslationEngine,
 ) {
-    suspend fun translate(text: String): Flow<TranslationState> = channelFlow {
+    fun translate(text: String): Flow<TranslationState> = channelFlow {
         send(TranslationState.Loading)
 
         try {
@@ -77,14 +79,13 @@ class TranslationRepository @Inject constructor(
                         )
                     )
                 )
-                close()
                 return@channelFlow
             }
 
-            val partialBuilder = StringBuilder()
-            val finalText = translationEngine.translate(text) { chunk ->
-                partialBuilder.append(chunk)
-                trySend(TranslationState.Streaming(partialBuilder.toString()))
+            currentCoroutineContext().ensureActive()
+
+            val finalText = translationEngine.translate(text) { partial ->
+                trySend(TranslationState.Streaming(partial))
             }
 
             translationDao.insert(
@@ -105,10 +106,10 @@ class TranslationRepository @Inject constructor(
                     )
                 )
             )
+        } catch (e: kotlinx.coroutines.CancellationException) {
+            throw e // Propagate cancellation, don't wrap as Error
         } catch (e: Exception) {
             send(TranslationState.Error(e.message ?: "Translation failed"))
-        } finally {
-            close()
         }
     }
 

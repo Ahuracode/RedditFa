@@ -3,10 +3,14 @@ package com.redditfa.core.storage
 import android.content.Context
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
 import kotlinx.coroutines.withContext
+import java.util.concurrent.atomic.AtomicReference
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -34,6 +38,8 @@ class ModelManager @Inject constructor(
     private val _modelState = MutableStateFlow<ModelState>(ModelState.NotDownloaded)
     val modelState: StateFlow<ModelState> = _modelState.asStateFlow()
 
+    private val currentDownloadJob = AtomicReference<Job?>(null)
+
     fun getModelPath(modelName: String): File {
         return File(modelsDir, modelName)
     }
@@ -48,18 +54,26 @@ class ModelManager @Inject constructor(
         return if (file.exists()) file.length() else 0L
     }
 
+    fun cancelDownload() {
+        currentDownloadJob.getAndSet(null)?.cancel()
+    }
+
     suspend fun downloadModel(
         url: String,
         modelName: String,
         expectedSha256: String? = null
     ): Result<File> = withContext(Dispatchers.IO) {
+        val job = currentCoroutineContext()[Job]
+        currentDownloadJob.set(job)
+
         val targetFile = getModelPath(modelName)
         val tempFile = File(modelsDir, "$modelName.tmp")
+        var connection: HttpURLConnection? = null
 
         try {
             _modelState.value = ModelState.Downloading(0f)
 
-            val connection = URL(url).openConnection() as HttpURLConnection
+            connection = URL(url).openConnection() as HttpURLConnection
             connection.connectTimeout = 30_000
             connection.readTimeout = 30_000
             connection.connect()
@@ -79,6 +93,9 @@ class ModelManager @Inject constructor(
                     var bytesRead: Int
 
                     while (input.read(buffer).also { bytesRead = it } != -1) {
+                        // Check for cancellation
+                        currentCoroutineContext().ensureActive()
+
                         output.write(buffer, 0, bytesRead)
                         downloadedBytes += bytesRead
 
@@ -87,12 +104,21 @@ class ModelManager @Inject constructor(
                             _modelState.value = ModelState.Downloading(progress)
                         }
                     }
+                    // Ensure data is flushed to disk before rename
+                    output.fd.sync()
                 }
             }
 
             // Verify SHA-256 if provided
             if (expectedSha256 != null) {
-                val actualSha256 = calculateSha256(tempFile)
+                val actualSha256 = try {
+                    calculateSha256(tempFile)
+                } catch (e: Exception) {
+                    tempFile.delete()
+                    val error = "SHA-256 calculation failed: ${e.message}"
+                    _modelState.value = ModelState.Error(error)
+                    return@withContext Result.failure(Exception(error))
+                }
                 if (!actualSha256.equals(expectedSha256, ignoreCase = true)) {
                     tempFile.delete()
                     val error = "SHA-256 mismatch: expected $expectedSha256, got $actualSha256"
@@ -108,16 +134,26 @@ class ModelManager @Inject constructor(
             if (!tempFile.renameTo(targetFile)) {
                 // Fallback: copy and delete
                 tempFile.copyTo(targetFile, overwrite = true)
-                tempFile.delete()
+                if (!tempFile.delete()) {
+                    // Best effort cleanup, log if needed
+                }
             }
 
+            currentDownloadJob.set(null)
             _modelState.value = ModelState.Downloaded(targetFile.absolutePath, targetFile.length())
             Result.success(targetFile)
 
         } catch (e: Exception) {
             tempFile.delete()
-            _modelState.value = ModelState.Error(e.message ?: "Download failed")
+            currentDownloadJob.set(null)
+            val errorMessage = when (e) {
+                is kotlinx.coroutines.CancellationException -> "Download cancelled"
+                else -> e.message ?: "Download failed"
+            }
+            _modelState.value = ModelState.Error(errorMessage)
             Result.failure(e)
+        } finally {
+            connection?.disconnect()
         }
     }
 

@@ -2,6 +2,7 @@ package com.redditfa.core.accessibility
 
 import android.accessibilityservice.AccessibilityService
 import android.accessibilityservice.AccessibilityServiceInfo
+import android.content.Intent
 import android.graphics.Rect
 import android.view.accessibility.AccessibilityEvent
 import android.view.accessibility.AccessibilityNodeInfo
@@ -11,7 +12,9 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
+import java.lang.ref.WeakReference
 
 /**
  * Accessibility service that monitors the Reddit app for text content
@@ -23,10 +26,12 @@ class RedditTranslationAccessibilityService : AccessibilityService() {
         private const val REDDIT_PACKAGE = "com.reddit.frontpage"
         private const val DEBOUNCE_DELAY_MS = 300L
         
-        // Singleton reference for external access
+        // Weak singleton reference to avoid memory leaks if onDestroy isn't called
         @Volatile
-        var instance: RedditTranslationAccessibilityService? = null
-            private set
+        private var instanceRef: WeakReference<RedditTranslationAccessibilityService>? = null
+        
+        val instance: RedditTranslationAccessibilityService?
+            get() = instanceRef?.get()
     }
 
     /**
@@ -52,7 +57,7 @@ class RedditTranslationAccessibilityService : AccessibilityService() {
 
     override fun onServiceConnected() {
         super.onServiceConnected()
-        instance = this
+        instanceRef = WeakReference(this)
         
         serviceInfo = AccessibilityServiceInfo().apply {
             eventTypes = AccessibilityEvent.TYPE_WINDOW_STATE_CHANGED or
@@ -97,6 +102,9 @@ class RedditTranslationAccessibilityService : AccessibilityService() {
      * Extracts all text nodes from the current screen.
      */
     private fun extractTextFromScreen() {
+        // Check if scope is still active before proceeding
+        if (!serviceScope.isActive) return
+        
         val rootNode = rootInActiveWindow ?: return
         
         try {
@@ -146,17 +154,19 @@ class RedditTranslationAccessibilityService : AccessibilityService() {
                 }
             }
             
-            // Traverse children
+            // Traverse children - collect all first to ensure proper cleanup
             val childCount = node.childCount
-            for (i in 0 until childCount) {
-                val child = node.getChild(i)
-                if (child != null) {
-                    try {
-                        traverseAndExtract(child, result)
-                    } finally {
-                        recycleNode(child)
-                    }
+            val children = mutableListOf<AccessibilityNodeInfo>()
+            try {
+                for (i in 0 until childCount) {
+                    node.getChild(i)?.let { children.add(it) }
                 }
+                for (child in children) {
+                    traverseAndExtract(child, result)
+                }
+            } finally {
+                // Ensure all children are recycled even if traversal fails
+                children.forEach { recycleNode(it) }
             }
         } catch (e: Exception) {
             // Node may become invalid during traversal, ignore
@@ -180,18 +190,37 @@ class RedditTranslationAccessibilityService : AccessibilityService() {
         // Cancel any pending operations
         debounceJob?.cancel()
     }
+    
+    override fun onUnbind(intent: Intent?): Boolean {
+        cleanup()
+        return super.onUnbind(intent)
+    }
 
     override fun onDestroy() {
+        cleanup()
         super.onDestroy()
-        instance = null
+    }
+    
+    /**
+     * Centralized cleanup to ensure resources are released.
+     * Safe to call multiple times.
+     */
+    private fun cleanup() {
+        instanceRef?.clear()
+        instanceRef = null
+        onTextExtracted = null
         debounceJob?.cancel()
-        serviceScope.cancel()
+        debounceJob = null
+        if (serviceScope.isActive) {
+            serviceScope.cancel()
+        }
     }
 
     /**
      * Forces an immediate text extraction, bypassing debounce.
      */
     fun forceExtraction() {
+        if (!serviceScope.isActive) return
         debounceJob?.cancel()
         serviceScope.launch {
             extractTextFromScreen()
